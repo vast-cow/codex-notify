@@ -54,7 +54,7 @@ While a Goal is active, the monitor sends `Goal idle` once per thread and turn a
 
 A transition to active, system error, or unloaded cancels the pending idle alert. A Goal stop, pause, deletion, or replacement also cancels it. After reconnecting, a fresh live idle event starts a new timer. The monitor remembers which turns already generated idle alerts across reconnects.
 
-If adjacent turns share a second and their identities are unclear, the monitor waits for history that identifies the turn for the current idle interval. A live turn ID, when available, helps match that interval to history.
+At delivery time the monitor checks the latest turn in history, the stored Goal, and the thread status reported by the app-server. If adjacent turns share a second and their identities are unclear, the monitor waits for history that identifies the turn for the current idle interval. A live turn ID, when available, helps match that interval to history.
 
 The app-server must enable `features.goals` to send Goal events. When the Goal API is disabled or unsupported, ordinary turns still generate notifications.
 

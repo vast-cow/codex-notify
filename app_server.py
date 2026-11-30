@@ -79,6 +79,7 @@ class ThreadMetadata:
     ephemeral: Optional[bool] = None
     archived: Optional[bool] = None
     failures: List[str] = field(default_factory=list)
+    status: Optional[str] = None
 
 
 def timestamp(value):
@@ -347,6 +348,9 @@ async def lookup_thread(rpc, settings, thread_id):
     try:
         if isinstance(thread, dict):
             metadata.cwd = _check_thread(thread, thread_id)
+            status = thread.get("status")
+            if isinstance(status, dict) and isinstance(status.get("type"), str):
+                metadata.status = status["type"]
             ephemeral = thread.get("ephemeral")
             if type(ephemeral) is bool:
                 metadata.ephemeral = ephemeral
