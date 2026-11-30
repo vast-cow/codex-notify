@@ -129,11 +129,16 @@ class FilterTests(unittest.TestCase):
         self.assertTrue(notifier.include_output)
 
     def test_invalid_numeric_configuration_names_the_setting_without_echoing_the_value(self):
-        for setting in ("timeout_seconds", "max_output_length"):
+        for setting in ("timeout_seconds", "max_output_length", "goal_idle_seconds"):
             with self.subTest(setting=setting):
                 with self.assertRaisesRegex(ValueError, rf"notification\.{setting} must be") as raised:
                     notifications.Notifier({"notification": {setting: "private config value"}})
                 self.assertNotIn("private config value", str(raised.exception))
+
+    def test_goal_idle_requires_finite_non_negative_seconds(self):
+        for value in (-1, float("inf"), float("nan"), True, None, 10**500):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, r"notification\.goal_idle_seconds"):
+                notifications.Notifier({"notification": {"goal_idle_seconds": value}})
 
     def test_extracts_text_from_summary(self):
         def user(*parts):

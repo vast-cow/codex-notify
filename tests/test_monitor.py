@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 from websockets.asyncio.server import serve, unix_serve
 from websockets.exceptions import ConnectionClosedOK
 
-from app_server import AppServerError, Settings, WebSocketClient
+from app_server import AppServerError, ConnectionLost, Settings, WebSocketClient
 from main import MonitorFormatter
 from monitor import Monitor
 from notifications import Notifier
@@ -249,6 +249,20 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("📋 Result:\nresponse …", goal_message)
                     self.assertIn(f"Thread: codex://threads/{state}", goal_message)
         self.assertEqual(self.send.call_count, 8)
+
+    async def test_idle_goal_uses_websocket_history_and_configured_destinations(self):
+        options = {"goal_idle_seconds": 0.05, "timeout_seconds": 7}
+        with patch("notifications.send_telegram") as telegram, self.assertLogs("notify", "INFO") as logs:
+            async with self.running_monitor(notification=options, telegram={"enabled": True}) as client:
+                await self.fixture.goal(client, "thread", goal_snapshot("thread", "active", int(self.startup) + 2))
+                self.fixture.histories["thread"] = [[self.recent("turn")]]
+                await self.fixture.status(client, "thread", "idle")
+                message = await asyncio.wait_for(self.messages.get(), 1)
+            self.assertIn("the thread has been idle for 0.05 seconds.", message)
+            telegram.assert_called_once_with({"enabled": True}, message, 7)
+            self.send.assert_called_once_with({"enabled": True}, message, 7)
+        self.assertEqual(sum(record.notification_type == "goal_idle" for record in logs.records
+                             if hasattr(record, "notification_type")), 2)
 
     async def test_history_before_goal_stop_defers_classification(self):
         thread_id = "thread"
@@ -1204,6 +1218,343 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
                 self.fixture.histories["thread"] = [[self.recent("unix")]]
                 await self.fixture.status(client, "thread", "idle")
                 self.assertIn("request unix", await asyncio.wait_for(self.messages.get(), 3))
+
+
+class IdleConnection:
+    def __init__(self, fixture, notify):
+        self.fixture = fixture
+        self.notify = notify
+        self.closed = asyncio.Event()
+        self.failure = None
+
+    async def request(self, method, params, *, timeout=None):
+        result = self.fixture.answer(method, params)
+        queue = self.fixture.deferred.get((method, params.get("threadId")))
+        if queue is not None:
+            response = asyncio.get_running_loop().create_future()
+            queue.put_nowait((response, result))
+            return await response
+        return result
+
+    async def wait_closed(self):
+        await self.closed.wait()
+        raise self.failure
+
+    def disconnect(self):
+        self.failure = ConnectionLost("test disconnect")
+        self.closed.set()
+
+
+class GoalIdleTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.fixture = Fixture()
+        self.connections = []
+        self.now = 100
+        self.wall = int(time.time())
+        self.started_at = self.wall - 60
+        loop = asyncio.get_running_loop()
+        loop.set_debug(False)
+        clock = patch.object(loop, "time", new=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        wall_clock = patch("monitor.time.time", new=lambda: self.wall)
+        wall_clock.start()
+        self.addCleanup(wall_clock.stop)
+
+    @asynccontextmanager
+    async def open(self, notify, timeout):
+        rpc = IdleConnection(self.fixture, notify)
+        self.connections.append(rpc)
+        yield rpc
+
+    async def start(self, **options):
+        notifier = Notifier({"notification": options})
+        self.messages = []
+        notifier.send = lambda message, **context: self.messages.append((message, context))
+        settings = Settings.from_config({"endpoint": "ws://127.0.0.1:8765"})
+        self.monitor = Monitor(settings, self, notifier, self.started_at)
+        task = asyncio.create_task(self.monitor.run())
+        self.addAsyncCleanup(self.stop, task)
+        await self.until(lambda: self.monitor.rpc is not None and self.monitor.loading is None)
+
+    @staticmethod
+    async def stop(task):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def until(self, condition):
+        for _ in range(100):
+            if condition():
+                return
+            await asyncio.sleep(0)
+        self.fail("monitor did not reach the expected state")
+
+    async def advance(self, seconds):
+        self.now += seconds
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    def notify(self, method, **params):
+        self.connections[-1].notify(method, params)
+
+    def status(self, thread_id, state):
+        self.notify("thread/status/changed", threadId=thread_id, status={"type": state, "activeFlags": []})
+
+    def goal(self, thread_id, status, *, created=None, turn_id=None):
+        if status is None:
+            self.fixture.metadata[thread_id]["goal"] = None
+            self.notify("thread/goal/cleared", threadId=thread_id)
+            return
+        created = self.started_at + 1 if created is None else created
+        snapshot = goal_snapshot(thread_id, status, created, self.wall)
+        self.fixture.metadata.setdefault(thread_id, {})["goal"] = snapshot
+        self.notify("thread/goal/updated", threadId=thread_id, turnId=turn_id, goal=snapshot)
+
+    def history(self, thread_id, turn_id, status="completed"):
+        turn = completion(turn_id, status=status, started_at=self.wall, completed_at=time.time())
+        self.fixture.histories[thread_id] = [[turn, *self.fixture.histories.get(thread_id, [[]])[0]]]
+
+    def waiting(self, thread_id):
+        interval = self.monitor.idle_intervals.get(thread_id)
+        return interval is not None and interval.task is not None
+
+    def idle_messages(self):
+        return [(context["thread_id"], context["turn_id"]) for _, context in self.messages
+                if context["notification_type"] == "goal_idle"]
+
+    async def test_deadline_and_duplicate_idle_observations(self):
+        await self.start(thread_url_template="codex://threads/{thread_id}")
+        self.goal("thread", "active")
+        self.history("thread", "turn")
+        self.status("thread", "idle")
+        await self.until(lambda: self.waiting("thread"))
+        self.wall += 300
+        await self.advance(5)
+        self.status("thread", "idle")
+        await self.advance(24)
+        self.assertEqual(self.idle_messages(), [])
+        await self.advance(1)
+        self.assertEqual(self.idle_messages(), [("thread", "turn")])
+        message, _ = self.messages[0]
+        self.assertIn("Codex CLI - Goal idle", message)
+        self.assertIn("The turn has completed and the thread has been idle for 30 seconds.", message)
+        self.assertIn("Project: example", message)
+        self.assertIn("response turn", message)
+        self.assertIn("codex://threads/thread", message)
+        self.status("thread", "idle")
+        await self.advance(30)
+        self.assertEqual(self.idle_messages(), [("thread", "turn")])
+
+    async def test_resume_restarts_wait_independently_of_other_threads(self):
+        await self.start(include_project=False, include_output=False)
+        for thread_id in ("one", "two"):
+            self.goal(thread_id, "active")
+            self.history(thread_id, "first")
+            self.status(thread_id, "idle")
+        await self.until(lambda: self.waiting("one") and self.waiting("two"))
+        await self.advance(5)
+        self.status("one", "active")
+        await self.advance(3)
+        self.status("one", "idle")
+        await self.advance(1)
+        self.assertFalse(self.waiting("one"))
+        self.history("one", "second")
+        await self.advance(1)
+        await self.until(lambda: self.waiting("one"))
+        await self.advance(20)
+        self.assertEqual(self.idle_messages(), [("two", "first")])
+        await self.advance(8)
+        self.assertEqual(self.idle_messages(), [("two", "first"), ("one", "second")])
+        self.assertNotIn("response second", self.messages[-1][0])
+        self.assertNotIn("Project", self.messages[-1][0])
+
+    async def test_delayed_history_preserves_original_deadline(self):
+        await self.start()
+        for thread_id in ("before", "after"):
+            self.goal(thread_id, "active")
+            self.status(thread_id, "idle")
+        await self.advance(0)
+        await self.advance(20)
+        self.history("before", "turn")
+        await self.advance(1)
+        await self.until(lambda: self.waiting("before"))
+        await self.advance(8)
+        self.assertEqual(self.idle_messages(), [])
+        await self.advance(1)
+        self.assertEqual(self.idle_messages(), [("before", "turn")])
+        await self.advance(5)
+        self.history("after", "turn")
+        await self.advance(1)
+        self.assertEqual(self.idle_messages(), [("before", "turn"), ("after", "turn")])
+
+    async def test_in_flight_history_cannot_confirm_a_new_idle_interval(self):
+        await self.start()
+        self.goal("thread", "active")
+        requests = self.fixture.deferred["thread/turns/list", "thread"] = asyncio.Queue()
+        self.history("thread", "old")
+        self.status("thread", "idle")
+        await self.until(lambda: not requests.empty())
+        old_reply, old_history = requests.get_nowait()
+        await self.advance(5)
+        self.status("thread", "active")
+        self.notify("turn/started", threadId="thread", turn={"id": "new"})
+        self.status("thread", "idle")
+        old_reply.set_result(old_history)
+        await self.until(lambda: not requests.empty())
+        stale_reply, stale_history = requests.get_nowait()
+        stale_reply.set_result(stale_history)
+        await self.advance(0)
+        await self.advance(30)
+        self.assertEqual(self.idle_messages(), [])
+        self.assertFalse(self.waiting("thread"))
+        self.history("thread", "new")
+        await self.until(lambda: not requests.empty())
+        reply, _ = requests.get_nowait()
+        del self.fixture.deferred["thread/turns/list", "thread"]
+        reply.set_result(self.fixture.page(self.fixture.histories["thread"], 0))
+        await self.until(lambda: bool(self.idle_messages()))
+        self.assertEqual(self.idle_messages(), [("thread", "new")])
+
+    async def test_unidentified_prior_turn_is_not_used_after_resuming_in_same_second(self):
+        await self.start()
+        self.goal("thread", "active")
+        requests = self.fixture.deferred["thread/turns/list", "thread"] = asyncio.Queue()
+        self.history("thread", "old")
+        self.status("thread", "idle")
+        await self.until(lambda: not requests.empty())
+        reply, history = requests.get_nowait()
+        await self.advance(5)
+        self.status("thread", "active")
+        self.status("thread", "idle")
+        del self.fixture.deferred["thread/turns/list", "thread"]
+        reply.set_result(history)
+        await self.advance(0)
+        await self.advance(30)
+        self.assertEqual(self.idle_messages(), [])
+        self.wall += 1
+        self.history("thread", "new")
+        await self.advance(1)
+        self.assertEqual(self.idle_messages(), [("thread", "new")])
+
+    async def test_a_turn_linked_to_the_previous_goal_cannot_alert_for_its_replacement(self):
+        await self.start()
+        self.goal("thread", "active", turn_id="old")
+        self.history("thread", "old")
+        self.goal("thread", "active", created=self.wall)
+        self.status("thread", "idle")
+        await self.until(lambda: ("thread", "old") in self.monitor.processed)
+        await self.advance(30)
+        self.assertEqual(self.messages, [])
+
+    async def test_goal_changes_cancel_pending_alerts_and_keep_stop_notifications(self):
+        await self.start(include_output=False)
+        states = ("complete", "blocked", "paused", "deleted", "replaced")
+        for state in states:
+            self.goal(state, "active")
+            self.history(state, "turn")
+            self.status(state, "idle")
+        await self.until(lambda: all(self.waiting(state) for state in states))
+        await self.advance(5)
+        for state in states:
+            if state == "deleted":
+                self.goal(state, None)
+            elif state == "replaced":
+                self.goal(state, "active", created=self.started_at + 2)
+            else:
+                self.goal(state, state, turn_id="turn")
+            self.status(state, "idle")
+        await self.until(lambda: len(self.messages) == 2)
+        await self.advance(30)
+        self.assertEqual(self.idle_messages(), [])
+        self.assertCountEqual(
+            [context["notification_type"] for _, context in self.messages],
+            ["goal_completed", "goal_interrupted"],
+        )
+
+    async def test_non_idle_status_and_failed_turns_cancel_or_prevent_alerts(self):
+        await self.start()
+        for state in ("systemError", "notLoaded"):
+            self.goal(state, "active")
+            self.history(state, "turn")
+            self.status(state, "idle")
+        await self.until(lambda: self.waiting("systemError") and self.waiting("notLoaded"))
+        for state in ("systemError", "notLoaded"):
+            self.status(state, state)
+        for state in ("failed", "interrupted"):
+            self.goal(state, "active")
+            self.history(state, "success-before-failure")
+            self.history(state, "failure", state)
+            self.status(state, "idle")
+        await self.until(lambda: all((state, "failure") in self.monitor.processed
+                                     for state in ("failed", "interrupted")))
+        await self.advance(30)
+        self.assertEqual(self.messages, [])
+
+    async def test_disconnect_requires_new_idle_and_retains_deduplication(self):
+        await self.start()
+        self.goal("thread", "active")
+        self.fixture.loaded_pages = [["thread"]]
+        self.history("thread", "turn")
+        self.status("thread", "idle")
+        await self.until(lambda: self.waiting("thread"))
+        await self.advance(5)
+        for connection_count in (2, 3):
+            self.connections[-1].disconnect()
+            await self.until(lambda: self.monitor.rpc is None)
+            await self.advance(0)
+            await self.advance(1)
+            await self.until(lambda: len(self.connections) == connection_count and self.monitor.loading is None)
+            await self.advance(35)
+            expected = [] if connection_count == 2 else [("thread", "turn")]
+            self.assertEqual(self.idle_messages(), expected)
+            self.status("thread", "idle")
+            await self.advance(0)
+            await self.advance(29)
+            self.assertEqual(self.idle_messages(), expected)
+            await self.advance(1)
+            self.assertEqual(self.idle_messages(), [("thread", "turn")])
+
+    async def test_exclusions_are_applied_at_delivery(self):
+        await self.start(excluded_project_paths=["/projects/excluded"])
+        exclusions = {
+            "project": {"cwd": "/projects/excluded"},
+            "ephemeral": {"ephemeral": True},
+            "archived": {"archived": True},
+        }
+        for thread_id in exclusions:
+            self.goal(thread_id, "active")
+            self.history(thread_id, "turn")
+            self.status(thread_id, "idle")
+        await self.until(lambda: all(self.waiting(thread_id) for thread_id in exclusions))
+        for thread_id, metadata in exclusions.items():
+            self.fixture.metadata[thread_id].update(metadata)
+        await self.advance(30)
+        self.assertEqual(self.messages, [])
+
+    async def test_zero_disables_goal_idle(self):
+        await self.start(goal_idle_seconds=0)
+        self.goal("thread", "active")
+        self.history("thread", "turn")
+        self.status("thread", "idle")
+        await self.advance(60)
+        self.assertEqual(self.messages, [])
+        self.assertFalse(self.monitor.idle_intervals)
+
+    async def test_fractional_wait_and_resume_during_delivery_lookup(self):
+        await self.start(goal_idle_seconds=0.5)
+        self.goal("thread", "active")
+        self.history("thread", "turn")
+        self.status("thread", "idle")
+        await self.until(lambda: self.waiting("thread"))
+        requests = self.fixture.deferred["thread/read", "thread"] = asyncio.Queue()
+        await self.advance(0.25)
+        self.assertTrue(requests.empty())
+        await self.advance(0.25)
+        reply, metadata = requests.get_nowait()
+        reply.set_result(metadata)
+        self.status("thread", "active")
+        await self.advance(1)
+        self.assertEqual(self.messages, [])
 
 
 class BackoffTests(unittest.IsolatedAsyncioTestCase):

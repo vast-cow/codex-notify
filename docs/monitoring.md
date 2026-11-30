@@ -50,6 +50,12 @@ Live `thread/goal/updated` events generate `Goal completed` for `complete` and `
 
 Each stop state alerts once per period of Goal execution. Resuming a Goal lets it alert again. Pausing or deleting a Goal resumes ordinary completion notifications for turns that start afterward. The monitor suppresses `Task done` for Goal turns, including turns whose second-resolution timestamps leave their association with a Goal ambiguous. `Action required` alerts also work during Goals.
 
+While a Goal is active, the monitor sends `Goal idle` once per thread and turn after the most recent turn is confirmed as completed in history and the thread has been idle for `notification.goal_idle_seconds`. The timer starts at the first live idle event and keeps running while history catches up. If confirmation comes after the deadline, the monitor evaluates the notification as soon as history confirms the turn. The message includes the configured idle time and uses the same project, optional turn output, thread link, destination, and exclusion settings as other Goal notifications. Delivery logs use `notification_type='goal_idle'`.
+
+A transition to active, system error, or unloaded cancels the pending idle alert. A Goal stop, pause, deletion, or replacement also cancels it. After reconnecting, a fresh live idle event starts a new timer. The monitor remembers which turns already generated idle alerts across reconnects.
+
+If adjacent turns share a second and their identities are unclear, the monitor waits for history that identifies the turn for the current idle interval. A live turn ID, when available, helps match that interval to history.
+
 The app-server must enable `features.goals` to send Goal events. When the Goal API is disabled or unsupported, ordinary turns still generate notifications.
 
 ## Notification filters
@@ -59,6 +65,7 @@ The monitor confirms a turn's result using `thread/turns/list` and evaluates suc
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `notification.excluded_project_paths` | `[]` | Suppresses exact working-directory matches after expanding `~` and normalizing paths. |
+| `notification.goal_idle_seconds` | `30` | Idle wait for an active Goal after a successful turn. Use a positive finite number of seconds, including fractions, or `0` to disable the alert. |
 | `app_server.skip_ephemeral` | `true` | Suppresses known ephemeral threads. Completion notifications require readable history even when this filter is disabled. |
 | `app_server.skip_archived` | `true` | Suppresses archived threads. Archive membership requires an exact thread ID match in `thread/list`. |
 | `app_server.on_lookup_failure` | `notify` | If the working directory, an enabled filter state, or the Goal state for a turn is unknown, `notify` logs the issue and proceeds, `skip` suppresses the notification, and `error` suppresses it and logs an error. Monitoring continues. A confirmed exclusion takes precedence. |

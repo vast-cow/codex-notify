@@ -14,6 +14,7 @@
     "excluded_project_paths": [],
     "include_input": true,
     "include_output": true,
+    "goal_idle_seconds": 30,
     "truncate_enabled": true,
     "max_output_length": 140,
     "thread_url_template": "",

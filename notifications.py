@@ -92,7 +92,7 @@ def thread_link_lines(thread_id, options):
     return []
 
 
-def format_message(event, config, *, goal=None):
+def format_message(event, config, *, goal=None, goal_idle_seconds=None):
     options = config.get("notification", {})
 
     title = options.get("title", "Codex CLI")
@@ -103,7 +103,12 @@ def format_message(event, config, *, goal=None):
             return truncate(text, max_length)
         return str(text or "")
 
-    if goal is None:
+    if goal_idle_seconds is not None:
+        lines = [
+            f"🔔 {title} - Goal idle",
+            f"\nThe turn has completed and the thread has been idle for {goal_idle_seconds} seconds.",
+        ]
+    elif goal is None:
         lines = [f"✅ {title} - Task done"]
     elif goal.status == "complete":
         lines = [f"✅ {title} - Goal completed", f"\nState: {goal.status}"]
@@ -218,6 +223,17 @@ class Notifier:
         self.config = config
         self.excluded_paths = excluded_paths(options)
         self.include_output = options.get("include_output", True)
+        idle_seconds = options.get("goal_idle_seconds", 30)
+        idle_error = "notification.goal_idle_seconds must be a finite non-negative number"
+        try:
+            valid_idle_seconds = (
+                type(idle_seconds) in (int, float) and math.isfinite(idle_seconds) and idle_seconds >= 0
+            )
+        except OverflowError:
+            valid_idle_seconds = False
+        if not valid_idle_seconds:
+            raise ValueError(idle_error)
+        self.goal_idle_seconds = idle_seconds
         timeout_error = "notification.timeout_seconds must be a finite positive number"
         try:
             self.timeout = float(options.get("timeout_seconds", 10))
@@ -244,6 +260,11 @@ class Notifier:
         message = format_message(event, self.config, goal=goal)
         notification_type = "goal_completed" if goal.status == "complete" else "goal_interrupted"
         self.send(message, notification_type=notification_type, thread_id=thread_id, turn_id=turn_id)
+
+    def notify_goal_idle(self, thread_id, cwd, goal, turn):
+        event = event_from_summary(thread_id, cwd, turn)
+        message = format_message(event, self.config, goal=goal, goal_idle_seconds=self.goal_idle_seconds)
+        self.send(message, notification_type="goal_idle", thread_id=thread_id, turn_id=turn["id"])
 
     def notify_action_required(self, thread_id, cwd, flags):
         options = self.config.get("notification", {})

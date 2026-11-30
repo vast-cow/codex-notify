@@ -48,12 +48,26 @@ class GoalPeriod:
 
 
 @dataclass
+class IdleInterval:
+    entered_at: float
+    earliest_completion: float
+    observed_second: int
+    expected_turn_id: Optional[str]
+    previous_turn_id: Optional[str]
+    previous_idle_second: Optional[int]
+    turn_id: Optional[str] = None
+    left_idle: bool = False
+    settled: bool = False
+    task: Optional[asyncio.Task] = None
+
+
+@dataclass
 class GoalExecution:
     goal: Optional[Goal] = None
     active_since: Optional[int] = None
     cleared_at: Optional[int] = None
     periods: list = field(default_factory=list)
-    turn_ids: set = field(default_factory=set)
+    turn_ids: dict = field(default_factory=dict)
     notification_goal: Optional[Goal] = None
     notified_stops: set = field(default_factory=set)
 
@@ -137,6 +151,12 @@ class GoalExecution:
             return None
         return None if uncertain else False
 
+    def active_goal_includes(self, turn_id, completed_at):
+        return (
+            self.active_since is not None and completed_at >= self.active_since
+            and self.turn_ids.get(turn_id, self.goal.created_at) == self.goal.created_at
+        )
+
 
 class Monitor:
     def __init__(self, settings, transport, notifier, started_at):
@@ -157,6 +177,9 @@ class Monitor:
         self.goal_lookups = {}
         self.goal_notifications = set()
         self.goal_events_since = math.floor(started_at)
+        self.idle_intervals = {}
+        self.started_turn_ids = {}
+        self.notified_idle_turns = set()
         self.disconnected_at = None
         self.rpc = None
         self.loading = None
@@ -177,6 +200,20 @@ class Monitor:
             self.on_status(params)
         elif method in ("thread/goal/updated", "thread/goal/cleared"):
             self.on_goal(params, cleared=method == "thread/goal/cleared")
+        elif method == "turn/started" and self.notifier.goal_idle_seconds:
+            self.on_turn_started(params)
+
+    def on_turn_started(self, params):
+        if not isinstance(params, dict) or not isinstance(params.get("turn"), dict):
+            return
+        thread_id, turn_id = params.get("threadId"), params["turn"].get("id")
+        if not isinstance(thread_id, str) or not thread_id or not isinstance(turn_id, str) or not turn_id:
+            return
+        previous = self.idle_intervals.get(thread_id)
+        if previous is not None and turn_id in (previous.turn_id, previous.expected_turn_id):
+            return
+        self.started_turn_ids[thread_id] = turn_id
+        self.cancel_goal_idle(thread_id, leave_idle=True)
 
     def on_goal(self, params, *, cleared):
         if not isinstance(params, dict):
@@ -195,6 +232,8 @@ class Monitor:
         execution = self.goals.get(thread_id)
         stale = goal is not None and execution is not None and execution.is_stale(goal)
         if not stale:
+            if cleared:
+                self.cancel_goal_idle(thread_id)
             lookup = self.goal_lookups.get(thread_id)
             if cleared and execution is not None and execution.clear_may_precede_snapshot():
                 # A clear carries no Goal identity. Keep the newer snapshot until another observation.
@@ -205,10 +244,12 @@ class Monitor:
                 execution = self.record_goal(thread_id, goal, uncertain_since, cleared=cleared)
             self.goal_lookups[thread_id] = GoalLookup(lookup.check if lookup else None)
         if turn_id is not None:
-            execution.turn_ids.add(turn_id)
+            execution.turn_ids[turn_id] = max(goal.created_at, execution.turn_ids.get(turn_id, goal.created_at))
         if goal is None:
             execution.update_notification_state(None)
             return
+        if goal.status == "active" and thread_id not in self.scans and self.goal_idle_waiting_for_history(thread_id):
+            self.schedule(thread_id, since=self.idle_intervals[thread_id].earliest_completion, reconcile=True)
         known_goals = (execution.goal, execution.notification_goal)
         if not any(known is not None and known.created_at == goal.created_at for known in known_goals):
             return
@@ -231,6 +272,13 @@ class Monitor:
     def record_goal(self, thread_id, goal, uncertain_since, *, cleared=False):
         observed_at = math.floor(time.time())
         execution = self.goals.setdefault(thread_id, GoalExecution())
+        previous = execution.goal
+        if (goal is not None and goal.status != "active") or (
+            previous is not None and (
+                previous.status != "active" or goal is None or goal.created_at != previous.created_at
+            )
+        ):
+            self.cancel_goal_idle(thread_id)
         if cleared and execution.cleared_at is None:
             execution.cleared_at = observed_at
         execution.update(goal, observed_at, uncertain_since)
@@ -282,6 +330,10 @@ class Monitor:
                   state, sorted(self.waiting_flags.get(thread_id, ())), extra={"thread_id": thread_id})
         if self.loading is not None:
             self.loading[thread_id] = state
+        if state != "idle":
+            self.cancel_goal_idle(thread_id, leave_idle=True)
+            if state != "active":
+                self.started_turn_ids.pop(thread_id, None)
         if state == "notLoaded":
             self.loaded.discard(thread_id)
         else:
@@ -290,10 +342,98 @@ class Monitor:
             self.active_since.setdefault(thread_id, received_at)
         else:
             since = self.active_since.pop(thread_id, None)
+            previous = self.idle_intervals.get(thread_id)
+            if state == "idle" and self.notifier.goal_idle_seconds and (previous is None or previous.left_idle):
+                self.idle_intervals[thread_id] = IdleInterval(
+                    entered_at=asyncio.get_running_loop().time(),
+                    earliest_completion=max(self.started_at, since if since is not None else self.started_at),
+                    observed_second=received_at,
+                    expected_turn_id=self.started_turn_ids.pop(thread_id, None),
+                    previous_turn_id=(previous.turn_id or previous.expected_turn_id) if previous else None,
+                    previous_idle_second=previous.observed_second if previous else None,
+                )
             if since is None:
                 self.schedule(thread_id, since=received_at - COMPLETION_LOOKBACK, reconcile=True)
             else:
                 self.schedule(thread_id, since=since)
+
+    def cancel_goal_idle(self, thread_id, *, leave_idle=False):
+        interval = self.idle_intervals.get(thread_id)
+        if interval is not None:
+            interval.settled = True
+            interval.left_idle |= leave_idle
+            if interval.task is not None:
+                interval.task.cancel()
+                interval.task = None
+
+    def goal_idle_waiting_for_history(self, thread_id):
+        interval = self.idle_intervals.get(thread_id)
+        execution = self.goals.get(thread_id)
+        return (
+            interval is not None and not interval.settled
+            and execution is not None and execution.active_since is not None
+        )
+
+    def confirm_goal_idle(self, thread_id, interval, rows):
+        if interval is None or interval is not self.idle_intervals.get(thread_id) or interval.settled:
+            return
+        # Only the newest row can describe the turn that preceded this idle interval.
+        turn = rows[0] if rows else None
+        turn_id = turn.get("id") if isinstance(turn, dict) else None
+        if not isinstance(turn_id, str) or not turn_id or turn_id == interval.previous_turn_id:
+            return
+        if interval.expected_turn_id is not None and turn_id != interval.expected_turn_id:
+            return
+        completed_at = timestamp(turn.get("completedAt"))
+        if completed_at is None or completed_at < interval.earliest_completion:
+            return
+        # If we never identified the preceding interval's turn, a row in its
+        # second-resolution window could still be that turn.
+        if (
+            interval.expected_turn_id is None and interval.previous_turn_id is None
+            and interval.previous_idle_second is not None and math.floor(completed_at) <= interval.previous_idle_second
+        ):
+            return
+        interval.turn_id = turn_id
+        key = (thread_id, turn_id)
+        if key in self.notified_idle_turns or turn.get("status") in ("failed", "interrupted"):
+            interval.settled = True
+            return
+        if turn.get("status") != "completed" or not isinstance(turn.get("items"), list):
+            return
+        if not self.goal_idle_waiting_for_history(thread_id) or self.goal_lookups[thread_id].failure:
+            return
+        execution = self.goals[thread_id]
+        interval.settled = True
+        if execution.active_goal_includes(turn_id, completed_at):
+            interval.task = asyncio.create_task(self.process_goal_idle(thread_id, interval, execution.goal, turn))
+
+    async def process_goal_idle(self, thread_id, interval, goal, turn):
+        loop = asyncio.get_running_loop()
+        deadline = interval.entered_at + self.notifier.goal_idle_seconds
+        rpc = self.rpc
+        turn_id = turn["id"]
+        try:
+            while (remaining := deadline - loop.time()) > 0:
+                await asyncio.sleep(remaining)
+            metadata = await lookup_thread(rpc, self.settings, thread_id)
+            execution = self.goals[thread_id]
+            key = (thread_id, turn_id)
+            if (
+                self.rpc is rpc and rpc.failure is None
+                and self.idle_intervals.get(thread_id) is interval
+                and interval.task is asyncio.current_task() and interval.turn_id == turn_id
+                and execution.active_goal_includes(turn_id, turn["completedAt"])
+                and execution.goal.created_at == goal.created_at
+                and key not in self.notified_idle_turns
+                and self.allow_notification(thread_id, turn_id, metadata)
+            ):
+                self.notified_idle_turns.add(key)
+                self.notifier.notify_goal_idle(thread_id, metadata.cwd, execution.goal, turn)
+        except ConnectionLost:
+            pass
+        finally:
+            interval.task = None
 
     def update_waiting_flags(self, thread_id, active_flags):
         if not isinstance(active_flags, list):
@@ -386,7 +526,12 @@ class Monitor:
                         finally:
                             self.rpc = None
                             self.disconnected_at = math.floor(time.time())
-                            checks = (*self.scans.values(), *self.action_checks.values())
+                            idle_tasks = tuple(
+                                interval.task for interval in self.idle_intervals.values()
+                                if interval.task is not None
+                            )
+                            self.idle_intervals.clear()
+                            checks = (*self.scans.values(), *self.action_checks.values(), *idle_tasks)
                             for check in checks:
                                 check.cancel()
                             await asyncio.gather(*checks, return_exceptions=True)
@@ -399,6 +544,8 @@ class Monitor:
                     self.goal_lookups.clear()
                     self.waiting_flags.clear()
                     self.pending_actions.clear()
+                    self.idle_intervals.clear()
+                    self.started_turn_ids.clear()
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, MAX_RECONNECT_DELAY)
         finally:
@@ -430,7 +577,9 @@ class Monitor:
                             thread_id, check, deadline, incomplete_turns,
                         )
                     confirmed |= observed
-                    retry = check.reconcile or unresolved or not confirmed
+                    retry = (
+                        check.reconcile or unresolved or not confirmed or self.goal_idle_waiting_for_history(thread_id)
+                    )
                 except ConnectionLost as exc:
                     log.debug("Turn history check interrupted (%s)", exc, extra=context)
                     return
@@ -449,6 +598,7 @@ class Monitor:
                     log.debug("Turn history check superseded by a new signal", extra=context)
                     continue
                 finished = not retry or deadline - loop.time() <= POLL_INTERVAL
+                keep_checking_idle = retry and self.goal_idle_waiting_for_history(thread_id)
                 report = log.error if self.settings.on_lookup_failure == "error" else log.warning
                 report_issue = report if finished else log.debug
                 for turn_id, reason in incomplete_turns.items():
@@ -460,8 +610,11 @@ class Monitor:
                     elif retry and not check.reconcile and not incomplete_turns:
                         log.info("Turn history did not confirm the completion within the retry window",
                                  extra=context)
-                    self.pending.pop(thread_id)
-                    return
+                    if not keep_checking_idle:
+                        self.pending.pop(thread_id)
+                        return
+                    # An active Goal can remain idle longer than the ordinary history retry window.
+                    deadline = loop.time() + HISTORY_TIMEOUT
                 log.debug("Retrying turn history check (%s)", failure or "checking for more completions",
                           extra=context)
                 await asyncio.sleep(POLL_INTERVAL)
@@ -475,11 +628,20 @@ class Monitor:
         unresolved = False
         malformed = False
         goal_checked = False
+        interval = self.idle_intervals.get(thread_id)
+        first_page = True
         async for rows in turn_history(self.rpc, thread_id, deadline):
             lookup = self.goal_lookups.get(thread_id)
-            if not goal_checked and (lookup is None or lookup.check is not check):
+            retry_idle_goal = (
+                first_page and lookup is not None and lookup.failure is not None
+                and interval is self.idle_intervals.get(thread_id) and self.goal_idle_waiting_for_history(thread_id)
+            )
+            if not goal_checked and (lookup is None or lookup.check is not check or retry_idle_goal):
                 await self.sync_goal(thread_id, check)
                 goal_checked = True
+            if first_page:
+                first_page = False
+                self.confirm_goal_idle(thread_id, interval, rows)
             reached_startup = False
             # Process each page before requesting the next one so an older page
             # failing cannot suppress completions already confirmed by history.
