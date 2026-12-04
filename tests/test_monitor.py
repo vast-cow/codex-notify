@@ -100,12 +100,16 @@ class Fixture:
             return {"thread": {
                 "id": thread_id, "cwd": cwd, "ephemeral": properties.get("ephemeral", False),
                 "status": properties.get("status", {"type": "idle"}),
+                **properties.get("read_lineage", {"parentThreadId": None, "source": "cli"}),
             }}
         if method == "thread/list":
             if properties.get("list_missing"):
                 return {"data": []}
+            if "list_rows" in properties:
+                return {"data": properties["list_rows"]}
             matches = params["archived"] == properties.get("archived", False)
-            return {"data": [{"id": thread_id, "cwd": cwd}] if matches else []}
+            row = {"id": thread_id, "cwd": cwd, **properties.get("list_lineage", {"source": "cli"})}
+            return {"data": [row] if matches else []}
         if method == "thread/goal/get":
             if "goal_failure" in properties:
                 raise AppServerError(properties["goal_failure"])
@@ -800,6 +804,95 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_for(lambda: len(self.monitor.waiting_flags) == 4 and not self.monitor.action_checks)
             self.assertIn("codex://allowed", await asyncio.wait_for(self.messages.get(), 1))
         self.assertEqual(self.send.call_count, 1)
+
+    async def test_either_sub_agent_marker_suppresses_every_notification(self):
+        markers = {"parent": {"parentThreadId": "main"}, "source": {"source": {"subAgent": None}}}
+        events = ("completion", "input", "approval", "complete", "blocked", "goal_idle")
+        self.fixture.metadata = {
+            f"{marker}-{event}": {"read_lineage": lineage}
+            for marker, lineage in markers.items() for event in events
+        }
+        expected = set(self.fixture.metadata)
+        created_at = int(self.startup) + 2
+        with self.assertLogs("notify", "INFO") as logs, patch("notifications.send_telegram") as telegram:
+            async with self.running_monitor(
+                notification={"goal_idle_seconds": 0.05, "include_output": False}, telegram={"enabled": True},
+            ) as client:
+                await self.wait_for(lambda: self.monitor.loading is None)
+                for marker in markers:
+                    for event in events:
+                        thread_id = f"{marker}-{event}"
+                        if event in ("input", "approval"):
+                            flag = USER_INPUT if event == "input" else APPROVAL
+                            await self.fixture.status(client, thread_id, "active", flag)
+                        elif event in ("complete", "blocked"):
+                            goal = goal_snapshot(thread_id, event, created_at)
+                            await self.fixture.goal(client, thread_id, goal, "goal-turn")
+                        else:
+                            if event == "goal_idle":
+                                goal = goal_snapshot(thread_id, "active", created_at)
+                                await self.fixture.goal(client, thread_id, goal)
+                            self.fixture.histories[thread_id] = [[self.recent("turn")]]
+                            await self.fixture.status(client, thread_id, "idle")
+                await self.wait_for(lambda: {
+                    record.thread_id for record in logs.records
+                    if record.getMessage() == "Skipped notification due to sub-agent thread"
+                } == expected)
+        self.send.assert_not_called()
+        telegram.assert_not_called()
+        self.assertEqual(self.fixture.requests["thread/list"], 0)
+
+    async def test_parent_and_ordinary_fork_notify_while_sub_agent_is_excluded(self):
+        self.fixture.metadata = {
+            "child": {"read_lineage": {"parentThreadId": "parent"}},
+            "fork": {"read_lineage": {"forkedFromId": "parent", "source": "cli"}},
+        }
+        parent_read = self.fixture.deferred["thread/read", "parent"] = asyncio.Queue()
+        self.fixture.histories = {
+            thread_id: [[self.recent(thread_id)]] for thread_id in ("parent", "child", "fork")
+        }
+        async with self.running_monitor(
+            server_overrides={"on_lookup_failure": "error", "timeout_seconds": 1},
+        ) as client:
+            await self.fixture.status(client, "parent", "idle")
+            response = await asyncio.wait_for(parent_read.get(), 1)
+            for thread_id in ("child", "fork"):
+                await self.fixture.status(client, thread_id, "idle")
+            await self.wait_for(lambda: ("child", "child") in self.monitor.processed)
+            self.assertIn("request fork", await asyncio.wait_for(self.messages.get(), 1))
+            await client.send(response)
+            self.assertIn("request parent", await asyncio.wait_for(self.messages.get(), 1))
+        self.assertEqual(self.send.call_count, 2)
+
+    async def test_sub_agent_lookup_uses_matching_list_row_before_applying_failure_policy(self):
+        self.fixture.metadata = {
+            "listed-child": {"read_lineage": {"parentThreadId": None}, "list_lineage": {"source": {"subAgent": None}}},
+            "listed-root": {"read_lineage": {"parentThreadId": None}},
+            "other-id-child": {"read_lineage": {}, "list_rows": [{"id": "child", "parentThreadId": "parent"}]},
+            "other-id-root": {"read_lineage": {}, "list_rows": [{"id": "root", "source": "cli"}]},
+            "undetermined": {"read_lineage": {"parentThreadId": None}, "list_lineage": {"source": "unknown"}},
+        }
+        unknown = {"other-id-child", "other-id-root", "undetermined"}
+        for policy in ("notify", "skip", "error"):
+            with self.subTest(policy=policy), self.assertLogs("notify", "INFO") as logs:
+                async with self.running_monitor(
+                    notification={"thread_url_template": "codex://threads/{thread_id}"},
+                    server_overrides={"on_lookup_failure": policy, "skip_archived": False, "skip_ephemeral": False},
+                ) as client:
+                    for thread_id in self.fixture.metadata:
+                        await self.fixture.status(client, thread_id, "active", USER_INPUT)
+                    await self.wait_for(lambda: len(self.monitor.waiting_flags) == len(self.fixture.metadata)
+                                        and not self.monitor.action_checks)
+                expected = {"listed-root"} | (unknown if policy == "notify" else set())
+                delivered = [self.messages.get_nowait().split("codex://threads/")[-1]
+                             for _ in range(self.messages.qsize())]
+                self.assertCountEqual(delivered, expected)
+                failures = [record for record in logs.records if record.getMessage().startswith(
+                    f"App-server lookup incomplete for sub-agent thread (on_lookup_failure={policy}"
+                )]
+                level = logging.ERROR if policy == "error" else logging.WARNING
+                self.assertCountEqual([(record.thread_id, record.levelno) for record in failures],
+                                      [(thread_id, level) for thread_id in unknown])
 
     async def test_action_alerts_share_lookup_policy_and_delivery_settings(self):
         self.fixture.metadata = {

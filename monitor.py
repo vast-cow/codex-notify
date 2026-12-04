@@ -833,7 +833,7 @@ class Monitor:
             log.info("Skipped notification from an excluded project", extra=context)
             return
 
-        states = {}
+        states = {"sub-agent thread": metadata.sub_agent}
         if self.settings.skip_ephemeral:
             states["ephemeral thread"] = metadata.ephemeral
         if self.settings.skip_archived:

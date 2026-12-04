@@ -77,10 +77,89 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabling_metadata_filters_still_looks_up_cwd(self):
         rpc = AsyncMock()
-        rpc.request.return_value = {"thread": {"id": "thread", "cwd": "/project"}}
+        rpc.request.return_value = {"thread": {"id": "thread", "cwd": "/project", "source": "cli"}}
         metadata = await lookup_thread(rpc, Settings(ENDPOINT, False, False), "thread")
         self.assertEqual(metadata.cwd, "/project")
         rpc.request.assert_awaited_once()
+
+    async def test_sub_agent_markers_short_circuit_other_metadata_lookups(self):
+        markers = (
+            {"parentThreadId": "parent", "source": "cli"},
+            {"parentThreadId": 42, "source": {"subAgent": None}},
+            *({"parentThreadId": None, "source": {"subAgent": value}}
+              for value in (None, False, "", {}, "review")),
+        )
+        for lineage in markers:
+            with self.subTest(lineage=lineage):
+                rpc = AsyncMock()
+                rpc.request.return_value = {"thread": {"id": "thread", "cwd": False, **lineage}}
+                metadata = await lookup_thread(rpc, Settings(ENDPOINT), "thread")
+                self.assertIs(metadata.sub_agent, True)
+                self.assertIsNone(metadata.cwd)
+                rpc.request.assert_awaited_once_with("thread/read", {"threadId": "thread", "includeTurns": False})
+
+    async def test_ordinary_thread_evidence_avoids_unnecessary_list_lookup(self):
+        cases = ({"parentThreadId": None, "source": "cli"}, {"source": "appServer"},
+                 {"source": {"custom": "integration"}})
+        for lineage in cases:
+            with self.subTest(lineage=lineage):
+                rpc = AsyncMock()
+                rpc.request.return_value = {"thread": {"id": "thread", "cwd": "/project", **lineage}}
+                metadata = await lookup_thread(rpc, Settings(ENDPOINT, False, False), "thread")
+                self.assertIs(metadata.sub_agent, False)
+                rpc.request.assert_awaited_once()
+
+    async def test_null_parent_without_ordinary_source_uses_matching_list_marker(self):
+        rpc = AsyncMock()
+        rpc.request.side_effect = [
+            {"thread": {"id": "thread", "cwd": "/project", "parentThreadId": None}},
+            {"data": [{"id": "thread", "source": {"subAgent": None}}]},
+        ]
+        metadata = await lookup_thread(rpc, Settings(ENDPOINT, False, False), "thread")
+        self.assertIs(metadata.sub_agent, True)
+        self.assertEqual(metadata.cwd, "/project")
+        self.assertEqual(rpc.request.await_count, 2)
+
+    async def test_incomplete_lineage_is_unknown_without_list_evidence(self):
+        cases = (
+            {"parentThreadId": None}, {"parentThreadId": None, "source": None},
+            {"parentThreadId": None, "source": "unknown"}, {"parentThreadId": None, "source": {}},
+            {"parentThreadId": 42, "source": "cli"},
+        )
+        for lineage in cases:
+            with self.subTest(lineage=lineage):
+                rpc = AsyncMock()
+                rpc.request.side_effect = [
+                    {"thread": {"id": "thread", "cwd": "/project", **lineage}},
+                    {"data": []},
+                    {"data": [{"id": "thread", "parentThreadId": None}]},
+                ]
+                metadata = await lookup_thread(rpc, Settings(ENDPOINT, False, False), "thread")
+                self.assertIsNone(metadata.sub_agent)
+                self.assertEqual(rpc.request.await_count, 3)
+
+    async def test_fork_origin_and_unknown_or_malformed_markers_do_not_classify_thread(self):
+        rpc = AsyncMock()
+        rpc.request.side_effect = [
+            {"thread": {"id": "thread", "cwd": "/project", "forkedFromId": "origin", "source": "unknown"}},
+            {"data": []},
+            {"data": [{"id": "thread", "parentThreadId": "", "source": {"custom": None}}]},
+        ]
+        metadata = await lookup_thread(rpc, Settings(ENDPOINT, False, False), "thread")
+        self.assertIsNone(metadata.sub_agent)
+        self.assertEqual(rpc.request.await_count, 3)
+
+    async def test_mismatched_read_uses_classification_from_the_requested_list_row(self):
+        rpc = AsyncMock()
+        rpc.request.side_effect = [
+            {"thread": {"id": "different", "cwd": "/other", "source": "cli"}},
+            {"data": [{"id": "thread", "source": {"subAgent": None}}]},
+        ]
+        metadata = await lookup_thread(rpc, Settings(ENDPOINT, False, False), "thread")
+        self.assertIs(metadata.sub_agent, True)
+        self.assertIsNone(metadata.cwd)
+        self.assertEqual(metadata.failures, ["thread identity mismatch"])
+        self.assertEqual(rpc.request.await_count, 2)
 
     async def test_working_directory_mismatch_invalidates_metadata(self):
         rpc = AsyncMock()
@@ -92,6 +171,32 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(metadata.cwd)
         self.assertIsNone(metadata.ephemeral)
         self.assertIn("working directory", metadata.failures[0])
+
+    async def test_list_sub_agent_marker_requires_consistent_working_directory(self):
+        rpc = AsyncMock()
+        rpc.request.side_effect = [
+            {"thread": {"id": "thread", "cwd": "/project", "ephemeral": False, "parentThreadId": None}},
+            {"data": [{"id": "thread", "cwd": "/different", "parentThreadId": "parent"}]},
+        ]
+        metadata = await lookup_thread(rpc, Settings(ENDPOINT), "thread")
+        self.assertIsNone(metadata.sub_agent)
+        self.assertIsNone(metadata.cwd)
+        self.assertIsNone(metadata.ephemeral)
+        self.assertIsNone(metadata.archived)
+        self.assertEqual(metadata.failures, ["thread identity mismatch (working directory)"])
+
+    async def test_list_row_can_upgrade_ordinary_read_classification(self):
+        for lineage, expected in (({"source": {"subAgent": None}}, True), ({"parentThreadId": None}, False)):
+            with self.subTest(lineage=lineage):
+                rpc = AsyncMock()
+                rpc.request.side_effect = [
+                    {"thread": {"id": "thread", "cwd": "/project", "source": "cli"}},
+                    {"data": [{"id": "thread", "cwd": "/project", **lineage}]},
+                ]
+                metadata = await lookup_thread(rpc, Settings(ENDPOINT), "thread")
+                self.assertIs(metadata.sub_agent, expected)
+                self.assertIs(metadata.archived, True)
+                self.assertEqual(rpc.request.await_count, 2)
 
     async def test_goal_states_require_matching_thread(self):
         rpc = AsyncMock()

@@ -80,6 +80,7 @@ class ThreadMetadata:
     archived: Optional[bool] = None
     failures: List[str] = field(default_factory=list)
     status: Optional[str] = None
+    sub_agent: Optional[bool] = None
 
 
 def timestamp(value):
@@ -316,9 +317,23 @@ async def pages(rpc, method, params, *, deadline=None):
         params = {**params, "cursor": cursor}
 
 
-def _check_thread(thread, thread_id, *expected_cwds):
-    if not isinstance(thread, dict) or thread.get("id") != thread_id:
-        raise ThreadIdentityError("thread identity mismatch")
+def _thread_sub_agent(thread):
+    parent_id = thread.get("parentThreadId")
+    source = thread.get("source")
+    if isinstance(parent_id, str) and parent_id:
+        return True
+    if isinstance(source, dict) and "subAgent" in source:
+        return True
+    if parent_id is not None:
+        return None
+    if source in ("cli", "vscode", "exec", "appServer") or (
+        isinstance(source, dict) and isinstance(source.get("custom"), str)
+    ):
+        return False
+    return None
+
+
+def _thread_cwd(thread, *expected_cwds):
     cwd = thread.get("cwd")
     if cwd is None:
         return None
@@ -345,45 +360,54 @@ async def lookup_thread(rpc, settings, thread_id):
 
     result = await lookup("thread/read", {"threadId": thread_id, "includeTurns": False})
     thread = result.get("thread") if isinstance(result, dict) else None
-    try:
-        if isinstance(thread, dict):
-            metadata.cwd = _check_thread(thread, thread_id)
+    if isinstance(thread, dict) and thread.get("id") == thread_id:
+        metadata.sub_agent = _thread_sub_agent(thread)
+        try:
+            metadata.cwd = _thread_cwd(thread)
+        except ThreadIdentityError as exc:
+            metadata.failures.append(str(exc))
+        else:
             status = thread.get("status")
             if isinstance(status, dict) and isinstance(status.get("type"), str):
                 metadata.status = status["type"]
             ephemeral = thread.get("ephemeral")
             if type(ephemeral) is bool:
                 metadata.ephemeral = ephemeral
-        elif result is not None:
-            metadata.failures.append("malformed thread/read result")
-        if settings.skip_ephemeral and metadata.ephemeral is True:
-            return metadata
+    elif isinstance(thread, dict):
+        metadata.failures.append("thread identity mismatch")
+    elif result is not None:
+        metadata.failures.append("malformed thread/read result")
+    if metadata.sub_agent is True or (settings.skip_ephemeral and metadata.ephemeral is True):
+        return metadata
 
-        if settings.skip_archived or metadata.cwd is None:
-            for archived in (True, False):
-                result = await lookup("thread/list", {
-                    "archived": archived,
-                    "includedThreadIds": [thread_id],
-                    "sourceKinds": list(SOURCE_KINDS),
-                    "modelProviders": [],
-                    "limit": 1,
-                })
-                rows = result.get("data") if isinstance(result, dict) else None
-                if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-                    if result is not None:
-                        metadata.failures.append("malformed thread/list result")
-                    continue
-                # Older servers may ignore includedThreadIds. Require an exact match.
-                for row in rows:
-                    if row.get("id") == thread_id:
-                        listed_cwd = _check_thread(row, thread_id, metadata.cwd)
-                        metadata.cwd = metadata.cwd or listed_cwd
-                        metadata.archived = archived
-                        break
-                if metadata.archived is not None:
-                    break
-    except ThreadIdentityError as exc:
-        return ThreadMetadata(failures=[str(exc)])
+    if settings.skip_archived or metadata.cwd is None or metadata.sub_agent is None:
+        for archived in (True, False):
+            result = await lookup("thread/list", {
+                "archived": archived,
+                "includedThreadIds": [thread_id],
+                "sourceKinds": list(SOURCE_KINDS),
+                "modelProviders": [],
+                "limit": 1,
+            })
+            rows = result.get("data") if isinstance(result, dict) else None
+            if not isinstance(rows, list):
+                if result is not None:
+                    metadata.failures.append("malformed thread/list result")
+                continue
+            # Older servers may ignore includedThreadIds. Require an exact match.
+            row = next((row for row in rows if isinstance(row, dict) and row.get("id") == thread_id), None)
+            if row is None:
+                continue
+            try:
+                listed_cwd = _thread_cwd(row, metadata.cwd)
+            except ThreadIdentityError as exc:
+                return ThreadMetadata(failures=[str(exc)])
+            listed_sub_agent = _thread_sub_agent(row)
+            if listed_sub_agent is not None:
+                metadata.sub_agent = listed_sub_agent
+            metadata.cwd = metadata.cwd or listed_cwd
+            metadata.archived = archived
+            break
 
     return metadata
 

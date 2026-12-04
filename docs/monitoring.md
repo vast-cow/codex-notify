@@ -62,13 +62,17 @@ The app-server must enable `features.goals` to send Goal events. When the Goal A
 
 The monitor confirms a turn's result using `thread/turns/list` and evaluates successfully completed turns for notification regardless of their duration. It uses the text from the persisted user messages and the last non-commentary assistant message in the summary. Formatting, truncation, thread links, and destination settings use the same configuration keys as v1. See [config.example.json](../config.example.json) for the full set of options.
 
+The monitor suppresses turn completion, action-required, and Goal notifications from sub-agent threads. It identifies a sub-agent by a non-empty `parentThreadId` string or a `subAgent` key in the `source` object. With an omitted or null parent ID, the monitor uses a recognized non-sub-agent source to establish ordinary thread status. Ordinary forks remain eligible under the usual notification filters. [Codex Thread schema](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/app-server-protocol/schema/typescript/v2/Thread.ts), [Codex SessionSource schema](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/app-server-protocol/schema/typescript/v2/SessionSource.ts)
+
+When `thread/read` leaves the thread type unknown, the monitor checks for an exact thread ID match in `thread/list`. The working directory must agree when both responses include it. A sub-agent marker also takes precedence when the monitor retrieves a matching list entry for another metadata check.
+
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `notification.excluded_project_paths` | `[]` | Suppresses exact working-directory matches after expanding `~` and normalizing paths. |
 | `notification.goal_idle_seconds` | `30` | Idle wait for an active Goal after a successful turn. Use a positive finite number of seconds, including fractions, or `0` to disable the alert. |
 | `app_server.skip_ephemeral` | `true` | Suppresses known ephemeral threads. Completion notifications require readable history even when this filter is disabled. |
 | `app_server.skip_archived` | `true` | Suppresses archived threads. Archive membership requires an exact thread ID match in `thread/list`. |
-| `app_server.on_lookup_failure` | `notify` | If the working directory, an enabled filter state, or the Goal state for a turn is unknown, `notify` logs the issue and proceeds, `skip` suppresses the notification, and `error` suppresses it and logs an error. Monitoring continues. A confirmed exclusion takes precedence. |
+| `app_server.on_lookup_failure` | `notify` | If the working directory, sub-agent status, an enabled filter state, or the Goal state for a turn is unknown, `notify` logs a warning and proceeds, `skip` suppresses the notification, and `error` suppresses it and logs an error. Monitoring continues. A confirmed exclusion takes precedence. |
 | `app_server.timeout_seconds` | `1.5` | Timeout for connection setup and each app-server request. |
 | `notification.timeout_seconds` | `10` | HTTP timeout for each enabled destination. |
 
